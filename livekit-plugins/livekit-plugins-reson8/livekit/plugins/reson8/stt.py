@@ -859,7 +859,7 @@ class SpeechStream(stt.RecognizeStream):
 
             try:
                 ws = await self._connect_ws()
-                self._input_ch.restart_provider_clock()
+                self._restart_connection_clock()
                 drain_started.clear()
                 reconnect = await self._run_connection_tasks(
                     asyncio.create_task(send_task(ws)),
@@ -892,11 +892,7 @@ class SpeechStream(stt.RecognizeStream):
             self._start_speaking()
 
             try:
-                current = build_speech_data(
-                    msg,
-                    language=self._opts.language,
-                    start_time_offset=self.start_time_offset,
-                )
+                current = build_speech_data(msg, language=self._opts.language)
             except (AttributeError, OverflowError, TypeError, ValueError) as e:
                 logger.warning(
                     "Ignoring malformed Reson8 turn payload",
