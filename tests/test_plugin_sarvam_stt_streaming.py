@@ -15,6 +15,8 @@ from livekit.agents.utils.aio.websocket import WebSocketCloseError
 from livekit.plugins import sarvam
 from livekit.plugins.sarvam import stt_streaming, tts
 
+from .fake_stt import attach_provider_audio_channels
+
 pytestmark = pytest.mark.plugin("sarvam")
 
 
@@ -31,7 +33,6 @@ def _make_stream(
     endpointing: str = "vad",
 ) -> stt_streaming.RealtimeSpeechStream:
     stream = object.__new__(stt_streaming.RealtimeSpeechStream)
-    stream._event_ch = _FakeEventChannel()
     stream._num_retries = 0
     stream._on_provider_progress = None
     stream._request_id = ""
@@ -61,13 +62,14 @@ def _make_stream(
     stream._utterance_start_audio_pos = 0.0
     stream._utterance_speech_end_audio_pos = None
     stream._utterance_speech_end_wall = None
-    stream._input_ch = SimpleNamespace(start_time_offset=0.0)
+    attach_provider_audio_channels(stream)
     stream._final_received_for_utterance = False
     stream._eos_emitted_for_utterance = False
     stream._manual_speech_started = False
     stream._flush_observed = False
     stream._stream_started_at = stt_streaming.time.time()
     stream._audio_position = 0.0
+    stream._keepalive_silence = []
     stream._last_audio_sent_at = stt_streaming.time.monotonic()
     stream._audio_duration_collector = stt_streaming.PeriodicCollector(
         callback=stt_streaming.RealtimeSpeechStream._on_audio_duration_report.__get__(
@@ -1779,7 +1781,10 @@ async def test_manual_endpointing_emits_boundary_events_and_resets_each_turn() -
 @pytest.mark.parametrize("switch_to_vad", [False, True], ids=["manual", "manual_to_vad"])
 async def test_manual_eos_precedes_final_received_during_send(switch_to_vad: bool) -> None:
     stream = _make_stream(endpointing="manual")
-    stream._input_ch = stt_streaming.stt.RecognizeStream._InputChan()
+    # a separate input channel: this audio does not move the stream's clocks
+    stream._input_ch = stt_streaming.stt.RecognizeStream._InputChan(
+        on_audio_enqueued=lambda *_: None, on_audio_dequeued=lambda _: None
+    )
     stream._input_ch.send_nowait(stt_streaming.rtc.AudioFrame.create(16000, 1, 8000))
     stream._input_ch.send_nowait(stream._FlushSentinel())
     stream._input_ch.close()
@@ -2274,6 +2279,65 @@ async def test_keepalive_sends_pending_config_and_buffered_audio_first() -> None
 
     chunk_bytes = int(16000 * stt_streaming.AUDIO_CHUNK_MS / 1000) * 2
     assert order == ["config.update", "audio:960", f"audio:{chunk_bytes}"]
+    stream._input_ch.close()
+    await asyncio.wait_for(task, timeout=1.0)
+
+
+def _second_of_audio() -> stt_streaming.rtc.AudioFrame:
+    # enqueued now, a frame covers the second before it
+    return stt_streaming.rtc.AudioFrame(
+        data=bytes(32000), sample_rate=16000, num_channels=1, samples_per_channel=16000
+    )
+
+
+@pytest.mark.virtual_time
+async def test_final_without_end_s_ends_before_the_keepalive_silence() -> None:
+    stream = _make_stream(endpointing="manual")
+    ws, _, _ = _keepalive_ws()
+    task = asyncio.create_task(stream._process_audio(ws))
+    await asyncio.sleep(1)
+    stream._input_ch.send_nowait(_second_of_audio())
+    await asyncio.sleep(stt_streaming.KEEPALIVE_INTERVAL_S + 1)
+    assert stream._audio_position == pytest.approx(1.05)  # the input plus one silence chunk
+
+    await stream._handle_message(
+        {"event": "transcript.final", "text": "hello", "language": "en-IN"}
+    )
+
+    final = stream._event_ch.events[-1]
+    assert final.type == stt_streaming.stt.SpeechEventType.FINAL_TRANSCRIPT
+    assert final.alternatives[0].end_time == pytest.approx(1.0, abs=1e-3)
+    stream._input_ch.close()
+    await asyncio.wait_for(task, timeout=1.0)
+
+
+@pytest.mark.virtual_time
+@pytest.mark.parametrize("server_times", [True, False])
+async def test_transcript_times_leave_out_the_keepalive_silence(server_times: bool) -> None:
+    """Sarvam counts the silence; times after it land on the input that followed the gap."""
+    stream = _make_stream()
+    ws, _, _ = _keepalive_ws()
+    task = asyncio.create_task(stream._process_audio(ws))
+    await asyncio.sleep(1)
+    stream._input_ch.send_nowait(_second_of_audio())
+    await asyncio.sleep(stt_streaming.KEEPALIVE_INTERVAL_S + 1)
+    input_ends = asyncio.get_running_loop().time()
+    stream._input_ch.send_nowait(_second_of_audio())
+    await asyncio.sleep(0)
+    assert stream._audio_position == pytest.approx(2.05)
+
+    await stream._handle_message({"event": "vad.speech_start", "utterance_idx": 0})
+    await stream._handle_message({"event": "vad.speech_end", "utterance_idx": 0})
+    final: dict[str, Any] = {"event": "transcript.final", "text": "hello", "language": "en-IN"}
+    if server_times:
+        final |= {"start_s": 1.25, "end_s": 2.05}
+    await stream._handle_message(final)
+
+    speech = stream._event_ch.events[-1].alternatives[0]
+    if server_times:
+        # input time 1.2 is 0.2 s into the second of input after the gap
+        assert speech.start_time == pytest.approx(input_ends - 0.8, abs=1e-3)
+    assert speech.end_time == pytest.approx(input_ends, abs=1e-3)
     stream._input_ch.close()
     await asyncio.wait_for(task, timeout=1.0)
 
